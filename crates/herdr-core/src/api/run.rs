@@ -81,11 +81,17 @@ pub(crate) fn tail(text: String, id: u32) -> String {
 }
 
 /// A stopping core starts nothing: whatever it started now would outlive the stop.
-pub(crate) fn not_stopping(st: &crate::runtime::State) -> Result<(), RpcError> {
-    match st.stopping {
-        true => Err(RpcError::new("unavailable", "the core is stopping", "run it again once it has stopped")),
-        false => Ok(()),
+/// Nor does one that is restarting: it would not be in the registry the next core loads,
+/// and the next core kills what its registry doesn't list. (Check and creation both
+/// happen under the state lock, which `restart::prepare` takes to set the flag.)
+pub(crate) fn not_stopping(core: &Core, st: &crate::runtime::State) -> Result<(), RpcError> {
+    if st.stopping {
+        return Err(RpcError::new("unavailable", "the core is stopping", "run it again once it has stopped"));
     }
+    if core.restart.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(RpcError::new("unavailable", "the core is restarting", "run it again once it has restarted"));
+    }
+    Ok(())
 }
 
 pub(super) async fn start(
@@ -93,7 +99,7 @@ pub(super) async fn start(
     p: RunParams,
     template: Option<crate::templates::Template>,
 ) -> Result<Terminal, RpcError> {
-    not_stopping(&core.lock())?;
+    not_stopping(core, &core.lock())?;
     core.ensure_holder().await.map_err(|e| {
         RpcError::new(
             "unavailable",
@@ -132,7 +138,7 @@ pub(super) async fn start(
     };
     let (id, rx) = {
         let mut st = core.lock();
-        not_stopping(&st)?;
+        not_stopping(core, &st)?;
         let instance = st
             .current()
             .ok_or_else(|| {
@@ -241,6 +247,14 @@ pub(crate) fn child_env(base: BTreeMap<String, String>, extra: BTreeMap<String, 
     if let Some(lang) = crate::locale::for_programs(&env) {
         env.insert("LANG".into(), lang); // a core started from Finder has none
     }
+    // A non-interactive caller can advertise a dumb (or empty) terminal.
+    // The child runs in Herdr's color-capable PTY, so use its defaults.
+    if env.get("TERM").is_some_and(|term| term.is_empty() || term == "dumb") {
+        env.remove("TERM");
+        if env.get("COLORTERM").is_some_and(String::is_empty) {
+            env.remove("COLORTERM");
+        }
+    }
     env.entry("TERM".into()).or_insert_with(|| "xterm-256color".into());
     env.entry("COLORTERM".into()).or_insert_with(|| "truecolor".into());
     if env.get("TERM_PROGRAM").is_none_or(|p| p == "herdr") {
@@ -252,6 +266,25 @@ pub(crate) fn child_env(base: BTreeMap<String, String>, extra: BTreeMap<String, 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn child_pty_uses_its_color_defaults_for_a_dumb_caller() {
+        use std::collections::BTreeMap;
+
+        let env = super::child_env(BTreeMap::new(), BTreeMap::from([
+            ("TERM".into(), "dumb".into()),
+            ("COLORTERM".into(), String::new()),
+        ]));
+        assert_eq!(env["TERM"], "xterm-256color");
+        assert_eq!(env["COLORTERM"], "truecolor");
+
+        let env = super::child_env(BTreeMap::new(), BTreeMap::from([
+            ("TERM".into(), "screen-256color".into()),
+            ("COLORTERM".into(), String::new()),
+        ]));
+        assert_eq!(env["TERM"], "screen-256color");
+        assert_eq!(env["COLORTERM"], "");
+    }
+
     #[test]
     fn a_long_output_keeps_whole_lines_from_its_end_even_mid_character() {
         let text = "é".repeat(30_000) + "\nlast line";
