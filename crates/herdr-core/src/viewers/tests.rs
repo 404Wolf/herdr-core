@@ -1246,7 +1246,7 @@ fn a_resize_history_viewer_gets_its_last_n_history_rows_after_clearing_its_own()
     core.queue_resize_paints(&mut core.lock(), id, None);
     let paint = resize_and_paint(&phone, channel);
     let mut start = vec![0x18];
-    start.extend(ghostty_vt::PAINT_RESET);
+    start.extend(synced_reset());
     start.extend(b"\x1b[3J");
     assert!(paint.starts_with(&start), "CAN, the screen reset, then ESC[3J: {:?}", String::from_utf8_lossy(&paint));
     assert!(has(&paint, "row06") && has(&paint, "row07") && has(&paint, "row08"), "the last 3 history rows");
@@ -1493,6 +1493,77 @@ fn paints_over_the_backlog_limit_are_delivered_not_dropped() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// PAINT_RESET as a paint carries it: the synchronized update begins once
+/// the reset has ended any stale one, before anything is cleared.
+fn synced_reset() -> Vec<u8> {
+    let reset = ghostty_vt::PAINT_RESET;
+    let at = sync_begins_at(reset);
+    assert!(at > 0, "PAINT_RESET ends a stale update first: {:?}", String::from_utf8_lossy(reset));
+    [&reset[..at], SYNC_BEGIN, &reset[at..]].concat()
+}
+
+/// Wolf, 2026-12-02: opening Herdr on the phone or the desktop raced the view
+/// through the whole history to the bottom. A paint with history arrives in
+/// many 16 KiB frames and viewers drew each one. Every paint is now one
+/// synchronized update (DEC 2026), begun before the reset clears anything and
+/// ended by its last frame, so a viewer goes from its old frame to the
+/// finished screen with nothing drawn in between: the attach paint with
+/// history, and a history-carrying resize paint, here split over frames.
+#[test]
+fn a_paint_split_into_frames_is_one_synchronized_update() {
+    let (core, id, root, desktop, leader) = core_with_heavy_history(300);
+    let phone = Arc::new(Conn::default());
+    let mut req = history_request(200);
+    req.size = (200, 4);
+    req.history = 200;
+    let channel = core.attach(&phone, id, req).unwrap();
+    phone.with(|out| out.credit(channel, 64 << 20));
+    let attached = frames(&phone, channel);
+    core.viewer_resize(&desktop, leader, 210, 4);
+    core.queue_resize_paints(&mut core.lock(), id, None);
+    let resized = frames(&phone, channel);
+    for (what, got) in [("attach", attached), ("resize", resized)] {
+        let data: Vec<Vec<u8>> = got.into_iter().filter(|f| f.0 == wire::DATA).map(|f| f.1).collect();
+        assert!(data.len() > 1, "{what}: the test needs a paint split across frames");
+        let paint = data.concat();
+        let begin = paint.windows(SYNC_BEGIN.len()).position(|w| w == SYNC_BEGIN).expect("begins an update");
+        let clear = paint.windows(4).position(|w| w == b"\x1b[2J").expect("clears the screen");
+        assert!(begin < clear, "{what}: held before the first clear, so no blank frame shows");
+        let mut viewer = ghostty_vt::Terminal::new(200, 4, 64 << 20);
+        viewer.write(b"the viewer's old frame\r\n");
+        for (n, frame) in data.iter().enumerate() {
+            viewer.write(frame);
+            let last = n + 1 == data.len();
+            assert_eq!(
+                viewer.dec_mode(2026),
+                !last,
+                "{what}: held through frame {n} of {}, released by the last",
+                data.len()
+            );
+        }
+        let text = viewer.plain_text();
+        assert!(text.contains("0100") && text.contains("0299"), "{what}: history and screen arrived");
+    }
+    drop(core);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A program mid-update (Claude Code wraps its frames in DEC 2026) does not
+/// leave a new viewer held: the paint ends its own update, as before.
+#[test]
+fn a_paint_of_a_program_mid_update_leaves_the_viewer_live() {
+    let (core, id, root) = core_with_screen(20, 4);
+    core.lock().screens.get_mut(&id).unwrap().write(b"row\r\n\x1b[?2026hhalf a frame");
+    let paint = first_paint(&core.lock(), id, 10);
+    assert!(paint.ends_with(SYNC_END), "a finished paint ends its update last");
+    let mut viewer = ghostty_vt::Terminal::new(20, 4, 1 << 20);
+    viewer.write(&paint);
+    assert!(!viewer.dec_mode(2026), "the viewer is not left holding the program's update");
+    assert!(viewer.plain_text().contains("half a frame"));
+    drop(core);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// The phone relies on ESC[3J coming after the reset's ED 2, however the
 /// paint is cut into frames: CAN, PAINT_RESET (ending ESC[H ESC[2J), ESC[3J,
 /// the history, then the screen, and nothing else between.
@@ -1509,9 +1580,10 @@ fn a_split_history_paint_keeps_can_reset_clear_history_screen_order_on_the_wire(
         from + paint[from..].windows(text.len()).position(|w| w == text).unwrap_or_else(|| panic!("{text:?}"))
     };
     assert_eq!(paint[0], 0x18, "CAN first");
-    assert_eq!(&paint[1..1 + ghostty_vt::PAINT_RESET.len()], ghostty_vt::PAINT_RESET);
+    let reset = synced_reset();
+    assert_eq!(&paint[1..1 + reset.len()], reset, "the reset, holding the viewer's frame before it clears");
     assert!(ghostty_vt::PAINT_RESET.ends_with(b"\x1b[H\x1b[2J"), "the reset ends with its ED 2");
-    let clear = 1 + ghostty_vt::PAINT_RESET.len();
+    let clear = 1 + reset.len();
     assert_eq!(&paint[clear..clear + 4], b"\x1b[3J", "ESC[3J right after the reset's ED 2");
     assert_eq!(paint.windows(4).filter(|w| w == b"\x1b[3J").count(), 1);
     let first = at(b"0247", clear);
@@ -1630,7 +1702,8 @@ fn reviewer_eight_mb_history_is_capped_and_ordered_across_frames() {
     assert_eq!(&bytes[..expected.len()], expected);
     assert_eq!(&bytes[expected.len()..], b"after-paint");
     assert_eq!(bytes[0], 0x18);
-    assert_eq!(&bytes[1..1 + ghostty_vt::PAINT_RESET.len()], ghostty_vt::PAINT_RESET);
+    let reset = synced_reset();
+    assert_eq!(&bytes[1..1 + reset.len()], reset);
     assert!(!has(&bytes, "\x1b[3J"));
 
     drop(core);

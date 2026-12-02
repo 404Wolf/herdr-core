@@ -52,7 +52,8 @@ fn resize_history_is_confirmed_here_and_through_a_relay_and_repaints_carry_histo
     let after = &phone.raw[at..];
     // 32..40 and the cursor row are the screen: 27..31 are the last 5 history rows.
     assert!(after.starts_with(b"\x1b[3J27\r\n28\r\n29\r\n30\r\n31"), "{:?}", String::from_utf8_lossy(after));
-    assert!(!has(after, b"26"), "only the last 5 history rows");
+    // Row 26 as a row (the paint's ESC[?2026l also holds "26").
+    assert!(!has(after, b"26\r\n"), "only the last 5 history rows");
 }
 
 /// Heavy rows (`R0000`..), each with many color changes: about 3 KB of VT

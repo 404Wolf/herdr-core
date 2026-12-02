@@ -1072,15 +1072,45 @@ fn finish_paint(st: &State, id: u32, painted: Vec<u8>) -> Vec<u8> {
     paint
 }
 
+/// Begins a synchronized update (DEC 2026): the viewer keeps showing its last
+/// frame until [`SYNC_END`].
+pub(crate) const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
+/// Ends a synchronized update.
+pub(crate) const SYNC_END: &[u8] = b"\x1b[?2026l";
+
+/// Where a paint's synchronized update begins: right after the reset ends
+/// any update the old stream left open, before it clears anything.
+fn sync_begins_at(screen: &[u8]) -> usize {
+    let reset = ghostty_vt::PAINT_RESET;
+    if !screen.starts_with(reset) {
+        return 0;
+    }
+    reset.windows(SYNC_END.len()).position(|w| w == SYNC_END).map_or(0, |at| at + SYNC_END.len())
+}
+
+/// A paint goes out as one synchronized update. It can carry thousands of
+/// history rows and arrives in many stream chunks; drawn as they came, the
+/// viewer would race through all of that history to the bottom on every
+/// attach, reattach and history-carrying resize. The update begins inside the
+/// reset (after it ends any stale update, before it clears the screen) and
+/// ends after the paint's own state, before an unfinished sequence's
+/// continuation, so the viewer goes from its old frame to the finished screen
+/// in one step. A paint cut short by a newer one is ended by the newer one's
+/// reset; viewers also bound how long they hold an update open.
 fn paint_state(st: &State, id: u32, screen: Vec<u8>) -> Vec<u8> {
     // A backlog may have ended in any parser state, not at an escape boundary.
-    let mut paint = vec![0x18];
-    paint.extend(screen);
+    let mut paint = Vec::with_capacity(screen.len() + 64);
+    paint.push(0x18);
+    let at = sync_begins_at(&screen);
+    paint.extend_from_slice(&screen[..at]);
+    paint.extend_from_slice(SYNC_BEGIN);
+    paint.extend_from_slice(&screen[at..]);
     let t = &st.reg.terminals[&id];
     paint.extend(if t.win32_input { b"\x1b[?9001h" } else { b"\x1b[?9001l" });
     let root = t.status.iter().map(|s| ("", s));
     for (rid, status) in root.chain(t.records.iter().map(|(k, s)| (k.as_str(), s))) {
         paint.extend(status.encode(rid).as_bytes());
     }
+    paint.extend_from_slice(SYNC_END);
     paint
 }
